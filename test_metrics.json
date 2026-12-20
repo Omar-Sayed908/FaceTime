@@ -1,0 +1,43 @@
+{
+  "metrics": {
+    "V1": {
+      "age_MAE": 6.736117362976074,
+      "age_RMSE": 9.463362064172394,
+      "age_MedianAE": 4.669816970825195,
+      "age_R2": 0.7734107375144958,
+      "age_bias": -0.6150047183036804,
+      "age_within_5y": 0.520242914979757,
+      "age_within_10y": 0.770242914979757,
+      "gender_accuracy": 0.8697705802968961,
+      "gender_precision_F": 0.9025487256371814,
+      "gender_recall_F": 0.8246575342465754,
+      "gender_recall_M": 0.913563829787234,
+      "gender_F1": 0.8618468146027202,
+      "gender_ROC_AUC": 0.9492881995045177,
+      "gender_BCE": 0.32194138262762795
+    },
+    "V2": {
+      "age_MAE": 5.398311138153076,
+      "age_RMSE": 7.688171357403578,
+      "age_MedianAE": 3.691226005554199,
+      "age_R2": 0.8504472374916077,
+      "age_bias": 0.27030161023139954,
+      "age_within_5y": 0.6035762483130904,
+      "age_within_10y": 0.8441295546558705,
+      "gender_accuracy": 0.9011470985155196,
+      "gender_precision_F": 0.9188801148600143,
+      "gender_recall_F": 0.8767123287671232,
+      "gender_recall_M": 0.9248670212765957,
+      "gender_F1": 0.8973010865755345,
+      "gender_ROC_AUC": 0.9659538035558146,
+      "gender_BCE": 0.24944466555022204
+    }
+  },
+  "paired_tests": {
+    "age: share of images where V2 is closer": 0.5961538461538461,
+    "age: Wilcoxon p-value": 7.811015598608087e-36,
+    "gender: only V1 correct": 115,
+    "gender: only V2 correct": 208,
+    "gender: McNemar exact p-value": 2.5591184465027957e-07
+  }
+}
