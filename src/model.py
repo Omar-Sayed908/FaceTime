@@ -244,8 +244,13 @@ def _inspect_h5_reference(h5_path: Path) -> Dict[str, object]:
 
 def verify_all_cases(ae_repo_dir: Optional[str] = None) -> None:
     """Build all 4 cases and verify exact parameter & layer alignment with the authors' .h5 models."""
-    default_ae_dir = Path(__file__).resolve().parent.parent / "AE"
-    ae_root = Path(ae_repo_dir) if ae_repo_dir is not None else default_ae_dir
+    repo_root = Path(__file__).resolve().parent.parent
+    if ae_repo_dir is not None:
+        ae_root = Path(ae_repo_dir)
+    elif (repo_root / "AE").is_dir():
+        ae_root = repo_root / "AE"
+    else:
+        ae_root = repo_root.parent / "AE"
 
     h5_candidates = {
         "Case-I": ae_root / "Case-I" / "IO" / "final_cnn_model_afterTraining_acc_0.878.h5",

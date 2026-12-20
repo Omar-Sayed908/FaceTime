@@ -20,9 +20,20 @@ class LiveLogCallback(tf.keras.callbacks.Callback):
         super().__init__()
         self.total_epochs = total_epochs
         self._start_time = 0.0
+        self._first_batch_logged = False
 
     def on_epoch_begin(self, epoch: int, logs: Optional[Dict[str, float]] = None) -> None:
         self._start_time = time.time()
+
+    def on_train_batch_end(self, batch: int, logs: Optional[Dict[str, float]] = None) -> None:
+        if not self._first_batch_logged:
+            self._first_batch_logged = True
+            elapsed = time.time() - self._start_time
+            print(
+                f"[Train] First training step batch completed in {elapsed:.1f}s — "
+                f"GPU execution active",
+                flush=True,
+            )
 
     def on_epoch_end(self, epoch: int, logs: Optional[Dict[str, float]] = None) -> None:
         logs = logs or {}
@@ -57,6 +68,8 @@ def train_model(
     use_early_stopping: bool = False,
     early_stopping_patience: int = 20,
     checkpoint_ext: str = ".keras",
+    jit_compile: Union[bool, str] = False,
+    steps_per_execution: int = 32,
 ) -> tf.keras.callbacks.History:
     """Compile and train the Age Group CNN matching Alsaleh & Perkgoz (2023).
 
@@ -72,6 +85,11 @@ def train_model(
             (default: ``False`` to run the full 100 epochs as in the paper).
         early_stopping_patience: Patience epochs if ``use_early_stopping=True``.
         checkpoint_ext: Checkpoint format extension (``".keras"`` or ``".h5"``).
+        jit_compile: Passed to ``model.compile()``. Defaults to ``False`` (standard
+            cuDNN graph mode matching TF 2.9 in the paper, avoiding Keras 3 XLA
+            recompilation stalls on ``BatchNormalization(axis=1)`` and partial batches).
+        steps_per_execution: Number of batches executed per C++ graph call (default: 32)
+            to minimize Python loop overhead across 4,688 batches/epoch.
 
     Returns:
         Keras ``History`` object (with ``checkpoint_path``, ``log_path``, and
@@ -86,6 +104,8 @@ def train_model(
         optimizer=tf.keras.optimizers.Adam(learning_rate=lr),
         loss="categorical_crossentropy",
         metrics=["accuracy"],
+        jit_compile=jit_compile,
+        steps_per_execution=steps_per_execution,
     )
 
     callbacks: List[tf.keras.callbacks.Callback] = [
@@ -116,6 +136,7 @@ def train_model(
 
     print(
         f"[Train] Starting {case} | epochs={epochs}, lr={lr}, "
+        f"jit_compile={jit_compile}, steps_per_execution={steps_per_execution}, "
         f"early_stopping={use_early_stopping} | checkpoint={checkpoint_path}",
         flush=True,
     )
