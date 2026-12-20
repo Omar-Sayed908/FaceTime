@@ -13,6 +13,29 @@ import tensorflow as tf
 from src.config import EPOCHS, LEARNING_RATE, PAPER_BENCHMARKS
 
 
+class LiveLogCallback(tf.keras.callbacks.Callback):
+    """Print one flushed summary line per epoch for live Kaggle background logs."""
+
+    def __init__(self, total_epochs: int) -> None:
+        super().__init__()
+        self.total_epochs = total_epochs
+        self._start_time = 0.0
+
+    def on_epoch_begin(self, epoch: int, logs: Optional[Dict[str, float]] = None) -> None:
+        self._start_time = time.time()
+
+    def on_epoch_end(self, epoch: int, logs: Optional[Dict[str, float]] = None) -> None:
+        logs = logs or {}
+        elapsed = time.time() - self._start_time
+        print(
+            f"[Epoch {epoch + 1:03d}/{self.total_epochs:03d}] "
+            f"time={elapsed:.1f}s | "
+            f"loss={logs.get('loss', 0.0):.4f} | acc={logs.get('accuracy', 0.0):.4f} | "
+            f"val_loss={logs.get('val_loss', 0.0):.4f} | val_acc={logs.get('val_accuracy', 0.0):.4f}",
+            flush=True,
+        )
+
+
 def get_checkpoint_path(
     case: str,
     output_dir: str = "/kaggle/working",
@@ -66,6 +89,7 @@ def train_model(
     )
 
     callbacks: List[tf.keras.callbacks.Callback] = [
+        LiveLogCallback(total_epochs=epochs),
         tf.keras.callbacks.ModelCheckpoint(
             filepath=checkpoint_path,
             monitor="val_accuracy",
@@ -92,7 +116,8 @@ def train_model(
 
     print(
         f"[Train] Starting {case} | epochs={epochs}, lr={lr}, "
-        f"early_stopping={use_early_stopping} | checkpoint={checkpoint_path}"
+        f"early_stopping={use_early_stopping} | checkpoint={checkpoint_path}",
+        flush=True,
     )
 
     start_time = time.time()
@@ -101,7 +126,7 @@ def train_model(
         validation_data=val_ds,
         epochs=epochs,
         callbacks=callbacks,
-        verbose=1,
+        verbose=0,
     )
     elapsed_seconds = time.time() - start_time
     epochs_ran = max(1, len(history.history.get("loss", [])))
@@ -116,7 +141,8 @@ def train_model(
     )
     print(
         f"[Train] Completed {epochs_ran} epochs in {elapsed_seconds:,.1f}s "
-        f"(avg {avg_epoch_seconds:,.1f}s/epoch){ref_note}"
+        f"(avg {avg_epoch_seconds:,.1f}s/epoch){ref_note}",
+        flush=True,
     )
 
     history.checkpoint_path = checkpoint_path
@@ -204,7 +230,7 @@ def plot_training_history(
         if parent:
             os.makedirs(parent, exist_ok=True)
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        print(f"[Train] Saved training history plot to: {save_path}")
+        print(f"[Train] Saved training history plot to: {save_path}", flush=True)
 
     if show:
         plt.show()
