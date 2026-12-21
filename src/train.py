@@ -12,6 +12,101 @@ import tensorflow as tf
 
 from src.config import EPOCHS, LEARNING_RATE, PAPER_BENCHMARKS
 
+# Exact power-of-2 static loss scaling (2^9) for mixed_float16: prevents FP16
+# gradient underflow without overflowing 65,504 or triggering Keras 3's
+# LossScaleOptimizer multi-replica finiteness bug under MirroredStrategy.
+MIXED_PRECISION_LOSS_SCALE: float = 512.0
+
+
+def configure_accelerator(
+    mixed_precision: Union[bool, str, None] = "auto",
+) -> tf.distribute.Strategy:
+    """Configure GPU memory growth, Tensor Core mixed precision, and distribution strategy.
+
+    Args:
+        mixed_precision: Precision mode:
+            - ``"auto"`` (default): enables ``"mixed_float16"`` when all physical GPUs
+              support Tensor Cores (compute capability >= 7.0, e.g., Tesla T4 sm_75),
+              and stays ``"float32"`` on older GPUs (e.g., Pascal P100 sm_60) or CPU.
+            - ``True`` or ``"mixed_float16"``: force ``"mixed_float16"``.
+            - ``False``, ``None``, or ``"float32"``: force ``"float32"``.
+
+    Returns:
+        ``tf.distribute.MirroredStrategy()`` when multiple GPUs are available,
+        otherwise ``tf.distribute.get_strategy()`` (clean 1-GPU / CPU fallback).
+    """
+    gpus = tf.config.list_physical_devices("GPU")
+    gpu_summaries: List[str] = []
+    compute_capabilities: List[Optional[tuple]] = []
+
+    for gpu in gpus:
+        try:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        except RuntimeError:
+            pass
+
+        dev_name = gpu.name
+        cc: Optional[tuple] = None
+        try:
+            details = tf.config.experimental.get_device_details(gpu) or {}
+            dev_name = str(details.get("device_name", gpu.name))
+            raw_cc = details.get("compute_capability")
+            if raw_cc is not None:
+                cc = tuple(int(v) for v in raw_cc)
+        except Exception:
+            pass
+
+        compute_capabilities.append(cc)
+        cc_str = f"sm_{cc[0]}{cc[1]}" if cc and len(cc) >= 2 else "unknown CC"
+        gpu_summaries.append(f"{dev_name} ({cc_str})")
+
+    if isinstance(mixed_precision, bool):
+        policy_name = "mixed_float16" if mixed_precision else "float32"
+    elif mixed_precision is None:
+        policy_name = "float32"
+    elif isinstance(mixed_precision, str):
+        mp_norm = mixed_precision.strip().lower()
+        if mp_norm == "mixed_float16":
+            policy_name = "mixed_float16"
+        elif mp_norm == "float32":
+            policy_name = "float32"
+        elif mp_norm == "auto":
+            has_tensor_cores = bool(gpus) and all(
+                cc is not None and cc >= (7, 0) for cc in compute_capabilities
+            )
+            policy_name = "mixed_float16" if has_tensor_cores else "float32"
+        else:
+            raise ValueError(
+                f"Unsupported mixed_precision='{mixed_precision}'. "
+                "Expected 'auto', 'mixed_float16', 'float32', True, or False."
+            )
+    else:
+        raise ValueError(
+            f"Unsupported mixed_precision type: {type(mixed_precision).__name__}."
+        )
+
+    tf.keras.mixed_precision.set_global_policy(policy_name)
+    active_policy = tf.keras.mixed_precision.global_policy()
+
+    if len(gpus) > 1:
+        strategy: tf.distribute.Strategy = tf.distribute.MirroredStrategy()
+    else:
+        strategy = tf.distribute.get_strategy()
+
+    gpu_info = ", ".join(gpu_summaries) if gpu_summaries else "None (CPU fallback)"
+    print(
+        f"[Runtime] GPUs ({len(gpus)}): {gpu_info}",
+        flush=True,
+    )
+    print(
+        f"[Runtime] Strategy: {strategy.__class__.__name__} "
+        f"(replicas={strategy.num_replicas_in_sync}) | "
+        f"Dtype policy: {active_policy.name} "
+        f"(compute={active_policy.compute_dtype}, variable={active_policy.variable_dtype})",
+        flush=True,
+    )
+    return strategy
+
 
 class LiveLogCallback(tf.keras.callbacks.Callback):
     """Print one flushed summary line per epoch for live Kaggle background logs."""
@@ -69,7 +164,8 @@ def train_model(
     early_stopping_patience: int = 20,
     checkpoint_ext: str = ".keras",
     jit_compile: Union[bool, str] = False,
-    steps_per_execution: int = 32,
+    steps_per_execution: Optional[int] = None,
+    strategy: Optional[tf.distribute.Strategy] = None,
 ) -> tf.keras.callbacks.History:
     """Compile and train the Age Group CNN matching Alsaleh & Perkgoz (2023).
 
@@ -85,11 +181,14 @@ def train_model(
             (default: ``False`` to run the full 100 epochs as in the paper).
         early_stopping_patience: Patience epochs if ``use_early_stopping=True``.
         checkpoint_ext: Checkpoint format extension (``".keras"`` or ``".h5"``).
-        jit_compile: Passed to ``model.compile()``. Defaults to ``False`` (standard
-            cuDNN graph mode matching TF 2.9 in the paper, avoiding Keras 3 XLA
-            recompilation stalls on ``BatchNormalization(axis=1)`` and partial batches).
-        steps_per_execution: Number of batches executed per C++ graph call (default: 32)
-            to minimize Python loop overhead across 4,688 batches/epoch.
+        jit_compile: Passed to ``model.compile()`` on single-device runs. Always
+            forced to ``False`` when ``num_replicas_in_sync > 1`` (required by
+            ``MirroredStrategy``).
+        steps_per_execution: Number of batches executed per C++ graph call. Defaults
+            to ``1`` when ``num_replicas_in_sync > 1`` (required to avoid Keras 3's
+            ``multi_step_on_iterator`` placeholder error under ``MirroredStrategy``),
+            and ``32`` on single-device runs.
+        strategy: Optional ``tf.distribute.Strategy`` from ``configure_accelerator()``.
 
     Returns:
         Keras ``History`` object (with ``checkpoint_path``, ``log_path``, and
@@ -100,13 +199,63 @@ def train_model(
     checkpoint_path = get_checkpoint_path(case=case, output_dir=output_dir, ext=checkpoint_ext)
     log_path = os.path.join(output_dir, f"training_log_{case}.csv")
 
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=lr),
-        loss="categorical_crossentropy",
-        metrics=["accuracy"],
-        jit_compile=jit_compile,
-        steps_per_execution=steps_per_execution,
+    active_strategy = (
+        strategy
+        or getattr(model, "_distribute_strategy", None)
+        or tf.distribute.get_strategy()
     )
+    num_replicas = int(getattr(active_strategy, "num_replicas_in_sync", 1))
+
+    if (
+        num_replicas > 1
+        and getattr(model, "_distribute_strategy", None) is not active_strategy
+    ):
+        print(
+            f"[Train] Re-instantiating model inside {active_strategy.__class__.__name__} "
+            f"scope ({num_replicas} replicas)...",
+            flush=True,
+        )
+        weights = model.get_weights()
+        with active_strategy.scope():
+            scoped_model = tf.keras.models.clone_model(model)
+            scoped_model.set_weights(weights)
+        model = scoped_model
+
+    if num_replicas > 1:
+        if steps_per_execution is not None and int(steps_per_execution) > 1:
+            print(
+                f"[Train] Clamping steps_per_execution={steps_per_execution} -> 1 "
+                "for MirroredStrategy compatibility in Keras 3.",
+                flush=True,
+            )
+        effective_steps_per_exec = 1
+        effective_jit: Union[bool, str] = False
+    else:
+        effective_steps_per_exec = (
+            32 if steps_per_execution is None else int(steps_per_execution)
+        )
+        effective_jit = jit_compile
+
+    policy_name = model.dtype_policy.name
+    with active_strategy.scope():
+        if policy_name == "mixed_float16":
+            optimizer = tf.keras.optimizers.Adam(
+                learning_rate=lr,
+                loss_scale_factor=MIXED_PRECISION_LOSS_SCALE,
+            )
+            auto_scale_loss = False
+        else:
+            optimizer = tf.keras.optimizers.Adam(learning_rate=lr)
+            auto_scale_loss = True
+
+        model.compile(
+            optimizer=optimizer,
+            loss="categorical_crossentropy",
+            metrics=["accuracy"],
+            jit_compile=effective_jit,
+            steps_per_execution=effective_steps_per_exec,
+            auto_scale_loss=auto_scale_loss,
+        )
 
     callbacks: List[tf.keras.callbacks.Callback] = [
         LiveLogCallback(total_epochs=epochs),
@@ -136,7 +285,8 @@ def train_model(
 
     print(
         f"[Train] Starting {case} | epochs={epochs}, lr={lr}, "
-        f"jit_compile={jit_compile}, steps_per_execution={steps_per_execution}, "
+        f"replicas={num_replicas}, dtype_policy={policy_name}, "
+        f"jit_compile={effective_jit}, steps_per_execution={effective_steps_per_exec}, "
         f"early_stopping={use_early_stopping} | checkpoint={checkpoint_path}",
         flush=True,
     )

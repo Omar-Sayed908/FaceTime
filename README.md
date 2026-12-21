@@ -75,6 +75,7 @@ Direct inspection of the official `.h5` checkpoints revealed three essential det
    RUN_EPOCHS = 100
    ```
 5. **Run All Cells**. The notebook automatically:
+   - Configures multi-GPU distribution (`tf.distribute.MirroredStrategy`) across both GPUs on Kaggle **GPU T4 x2** (splitting global batch size `50` into `25` per GPU) and auto-enables Tensor Core `mixed_float16` on T4 GPUs (keeping `float32` master weights, `BatchNormalization`, and softmax loss), while falling back cleanly to single-GPU / `float32` on `P100` or CPU via `configure_accelerator()`.
    - Resolves nested Kaggle dataset folders (`.../combined_dataset/combined_dataset/` etc.) via `resolve_kaggle_paths()`.
    - Rewrites the CSVs' `/content/...` paths and verifies image files on disk.
    - Builds the verified CNN, trains with `ModelCheckpoint` (`best_model_{CASE}.keras`) and `CSVLogger` (`training_log_{CASE}.csv`).

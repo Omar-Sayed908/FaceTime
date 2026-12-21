@@ -183,6 +183,7 @@ def build_model(
         activation="softmax",
         kernel_initializer=_glorot(seed),
         bias_initializer="zeros",
+        dtype="float32",
         name="dense_1",
     )(x)
 

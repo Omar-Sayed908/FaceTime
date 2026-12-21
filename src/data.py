@@ -10,13 +10,17 @@ Reproduces the exact preprocessing pipeline of Alsaleh & Perkgoz (2023):
 To avoid severe small-file FUSE I/O bottlenecks on Kaggle's network-mounted
 ``/kaggle/input`` filesystem (234,400+ individual JPEGs across 100 epochs),
 ``load_datasets(..., use_cache=True)`` performs a one-time high-concurrency
-(64-thread, sorted-order) decode+resize pass into compact fixed-length binary
-shards under ``/tmp/age_cnn_cache/{case}`` and serves every epoch via pure C++
-``tf.data.FixedLengthRecordDataset`` with zero pixel precision loss.
+(96-thread, sorted-order) decode+resize pass into compact fixed-length binary
+shards under ``/tmp/age_cnn_cache/{case}`` (writing each training sample into
+its original uniformly shuffled CSV slot via ``np.memmap``) and serves every
+epoch via pure C++ ``tf.data.FixedLengthRecordDataset`` with
+``AutoShardPolicy.DATA`` for multi-GPU ``MirroredStrategy`` and zero pixel
+precision loss.
 """
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import json
 import math
@@ -42,13 +46,14 @@ from src.config import (
 _COLAB_AUG_PREFIX = "/content/combined_augmented_dataset/"
 _COLAB_COMB_PREFIX = "/content/combined_dataset/"
 
+_CACHE_FORMAT_VERSION = "v2"
 _DEFAULT_CACHE_DIR = "/tmp/age_cnn_cache"
-_DEFAULT_IO_WORKERS = 64
+_DEFAULT_IO_WORKERS = 96
 _DEFAULT_TRAIN_SHARDS = 16
-_CACHE_CHUNK_SIZE = 512
+_CACHE_CHUNK_SIZE = 2048
+_PREFETCH_CHUNKS = 2
 _SHUFFLE_BUFFER_SIZE = 20_000
 _READER_BUFFER_BYTES = 8 * 1024 * 1024
-_WRITER_BUFFER_BYTES = 4 * 1024 * 1024
 
 _DECODER_CACHE: Dict[Tuple[int, bool], Callable[[tf.Tensor], tf.Tensor]] = {}
 
@@ -211,6 +216,7 @@ def _compute_split_fingerprint(
     mid = n // 2
     payload = "|".join(
         [
+            _CACHE_FORMAT_VERSION,
             case,
             split_name,
             str(img_size),
@@ -331,8 +337,13 @@ def _build_split_cache(
     ]
 
     if preserve_order:
+        expected_shard_counts = [n_samples]
         shard_paths = [str(split_dir / f"{split_name}.bin")]
     else:
+        expected_shard_counts = [
+            (n_samples - s_idx + actual_shards - 1) // actual_shards
+            for s_idx in range(actual_shards)
+        ]
         shard_paths = [
             str(split_dir / f"{split_name}_shard_{idx:02d}.bin")
             for idx in range(actual_shards)
@@ -349,35 +360,38 @@ def _build_split_cache(
     next_log_at = 25_000 if n_samples >= 25_000 else n_samples + 1
     shard_counts = [0] * actual_shards
 
-    if preserve_order:
-        out_mmap = np.memmap(
-            shard_paths[0],
+    # Pre-allocate memmap files for both single- and multi-shard splits so remote FUSE
+    # reads happen in sorted filename order while every record lands in its original
+    # uniformly shuffled CSV slot (shard = orig_idx % actual_shards, slot = orig_idx // actual_shards).
+    shard_mmaps = [
+        np.memmap(
+            path,
             dtype=np_dtype,
             mode="w+",
-            shape=(n_samples, record_elems),
+            shape=(cnt, record_elems),
         )
-        shard_handles = None
-    else:
-        out_mmap = None
-        shard_handles = [
-            open(path, "wb", buffering=_WRITER_BUFFER_BYTES) for path in shard_paths
-        ]
+        for path, cnt in zip(shard_paths, expected_shard_counts)
+    ]
 
     try:
         with ThreadPoolExecutor(max_workers=io_workers) as pool:
-            # Prefetch first chunk immediately, then double-buffer I/O with TF decoding
             def _submit_chunk(start: int, end: int):
                 orig_idx = sorted_order[start:end]
                 paths_chunk = filenames_arr[orig_idx].tolist()
                 futures = [pool.submit(_read_raw_bytes, p) for p in paths_chunk]
                 return orig_idx, futures
 
-            pending = _submit_chunk(*chunk_ranges[0])
+            pending = deque()
+            next_submit_idx = 0
+            while next_submit_idx < len(chunk_ranges) and len(pending) < _PREFETCH_CHUNKS:
+                pending.append(_submit_chunk(*chunk_ranges[next_submit_idx]))
+                next_submit_idx += 1
 
-            for chunk_idx in range(len(chunk_ranges)):
-                orig_idx, futures = pending
-                if chunk_idx + 1 < len(chunk_ranges):
-                    pending = _submit_chunk(*chunk_ranges[chunk_idx + 1])
+            while pending:
+                orig_idx, futures = pending.popleft()
+                if next_submit_idx < len(chunk_ranges):
+                    pending.append(_submit_chunk(*chunk_ranges[next_submit_idx]))
+                    next_submit_idx += 1
 
                 raw_blobs = [fut.result() for fut in futures]
                 decoded_pixels = decode_chunk_fn(tf.constant(raw_blobs, dtype=tf.string)).numpy()
@@ -385,20 +399,20 @@ def _build_split_cache(
                 chunk_labels = labels_arr[orig_idx]
                 flat_pixels = decoded_pixels.reshape(chunk_len, img_size * img_size)
 
-                if preserve_order and out_mmap is not None:
-                    out_mmap[orig_idx, 0] = chunk_labels
-                    out_mmap[orig_idx, 1:] = flat_pixels
+                if actual_shards == 1:
+                    shard_mmaps[0][orig_idx, 0] = chunk_labels
+                    shard_mmaps[0][orig_idx, 1:] = flat_pixels
                     shard_counts[0] += chunk_len
-                elif shard_handles is not None:
-                    records = np.empty((chunk_len, record_elems), dtype=np_dtype)
-                    records[:, 0] = chunk_labels
-                    records[:, 1:] = flat_pixels
+                else:
                     shard_ids = orig_idx % actual_shards
+                    shard_slots = orig_idx // actual_shards
                     for s_idx in range(actual_shards):
                         mask = shard_ids == s_idx
                         count = int(np.count_nonzero(mask))
                         if count:
-                            shard_handles[s_idx].write(records[mask].tobytes())
+                            slots = shard_slots[mask]
+                            shard_mmaps[s_idx][slots, 0] = chunk_labels[mask]
+                            shard_mmaps[s_idx][slots, 1:] = flat_pixels[mask]
                             shard_counts[s_idx] += count
 
                 processed += chunk_len
@@ -412,14 +426,17 @@ def _build_split_cache(
                     )
                     next_log_at += 25_000
 
-        if out_mmap is not None:
-            out_mmap.flush()
+        for s_idx in range(len(shard_mmaps)):
+            shard_mmaps[s_idx].flush()
     finally:
-        if out_mmap is not None:
-            del out_mmap
-        if shard_handles is not None:
-            for handle in shard_handles:
-                handle.close()
+        while shard_mmaps:
+            del shard_mmaps[-1]
+
+    if shard_counts != expected_shard_counts:
+        raise IOError(
+            f"Cache shard count mismatch for '{split_name}': "
+            f"wrote {shard_counts}, expected {expected_shard_counts}."
+        )
 
     # Sanity-check written shard sizes before publishing the completion manifest
     for shard_path, count in zip(shard_paths, shard_counts):
@@ -452,6 +469,15 @@ def _build_split_cache(
     }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
+
+
+def _with_distribute_options(dataset: tf.data.Dataset) -> tf.data.Dataset:
+    """Attach AutoShardPolicy.DATA so MirroredStrategy splits batches cleanly across GPUs."""
+    options = tf.data.Options()
+    options.experimental_distribute.auto_shard_policy = (
+        tf.data.experimental.AutoShardPolicy.DATA
+    )
+    return dataset.with_options(options)
 
 
 def _build_cached_tf_dataset(
@@ -524,7 +550,7 @@ def _build_cached_tf_dataset(
     num_batches = math.ceil(total_samples / batch_size)
     dataset = dataset.apply(tf.data.experimental.assert_cardinality(num_batches))
     dataset = dataset.prefetch(tf.data.AUTOTUNE)
-    return dataset
+    return _with_distribute_options(dataset)
 
 
 def build_tf_dataset(
@@ -575,7 +601,7 @@ def build_tf_dataset(
         tf.data.experimental.assert_cardinality(math.ceil(n_samples / batch_size))
     )
     dataset = dataset.prefetch(tf.data.AUTOTUNE)
-    return dataset
+    return _with_distribute_options(dataset)
 
 
 def load_datasets(
@@ -604,7 +630,7 @@ def load_datasets(
             local binary shard cache in ``cache_dir`` (``/tmp/age_cnn_cache``) to
             eliminate remote FUSE I/O bottlenecks across 100 epochs on Kaggle.
         cache_dir: Local ephemeral directory for cached shards (default: ``"/tmp/age_cnn_cache"``).
-        io_workers: Thread pool size for one-time cache reads (default: 64).
+        io_workers: Thread pool size for one-time cache reads (default: 96).
         split_dfs: Optional pre-loaded ``(train_df, valid_df, test_df)`` tuple from
             ``load_split_dataframes()`` to avoid parsing the CSV files twice.
 

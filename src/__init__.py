@@ -25,6 +25,7 @@ _EXPORTS = {
     "build_model": "src.model",
     "count_model_params": "src.model",
     "verify_all_cases": "src.model",
+    "configure_accelerator": "src.train",
     "get_checkpoint_path": "src.train",
     "plot_training_history": "src.train",
     "train_model": "src.train",
